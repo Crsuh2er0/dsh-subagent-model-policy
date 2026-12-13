@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Subagent model policy",
+    "description": "Choose, for each Session, exactly which models and reasoning efforts a subagent may select, and set the defaults every new Session starts from. The policy button sits in the Session header next to the Session utilities; the defaults live in Settings. A change applies to the next delegation in that Session immediately, while subagents that are already running keep their route. A Session with no policy may only reuse its own model; once a policy is set, even the inherited route must be allowed by it."
+  }
+}

@@ -1,0 +1,8 @@
+# Dependencies are installed by pnpm into the profile that consumes this bundle.
+node_modules/
+.pnpm-store/
+pnpm-lock.yaml
+
+# Scratch output from local checks.
+.tmp-*
+*.log

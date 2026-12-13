@@ -1,0 +1,10 @@
+# dsh-subagent-model-policy bundle patch.
+#
+# One Host row provides the whole capability: the durable policy store, the
+# delegation guard, the discovery tool, and the browser API the Client half
+# reads. The Client half ships in the same package and is discovered from the
+# `dsh.client` manifest section, so no second row is needed.
+- insert:
+    - id: subagent-model-policy
+      name: 'dsh-subagent-model-policy'
+      config: {}
