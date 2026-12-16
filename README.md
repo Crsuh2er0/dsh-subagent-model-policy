@@ -21,7 +21,9 @@ Effort validation has two layers. With no Session policy configured, it is left 
 
 DSH's `subagent-model-selection-settings` row is a deployment-wide allowlist that the stock delegation tool enforces before any tool body runs. This plugin treats it as a read-only ceiling: it is read from the `configEditor` entry, never written, and the Session policy may only narrow it.
 
-The two layers stack. A route must be admitted by **both** the deployment ceiling and the Session policy, so a globally forbidden model cannot be enabled from a Session's header button. The editor says so: a Session boundary write refuses a route the ceiling forbids, a new-Session default is refused for the same reason, the catalogue is filtered to what both layers admit, the discovery tool marks such routes `blocked by the deployment ceiling`, and a refusal from the ceiling names the deployment rather than the Session.
+The two layers stack. A route must be admitted by **both** the deployment ceiling and the Session policy, so a globally forbidden model cannot be enabled from a Session's header button. The editor says so: the catalogue is filtered to what both layers admit, the discovery tool marks such routes `blocked by the deployment ceiling`, and a refusal from the ceiling names the deployment rather than the Session.
+
+A ceiling can also be narrowed *after* a policy was stored. The leftover route is already unusable, and it is no longer even rendered by the editor, so refusing the whole write over it would make every unrelated edit fail. Both `setPolicy` and `saveDefaults` therefore drop such routes and return them as `dropped`; the editor lists them before the save (a draft route the ceiling no longer admits) and after it (what was removed).
 
 Inheriting the parent route is the one path that stays open regardless of the ceiling, because DSH itself always allows a child to reuse its parent's route. That is what keeps a Session usable when its own model is outside the ceiling. Naming that route *explicitly* is a different matter: it is an explicit selection and is subject to the ceiling, so with an empty ceiling it is refused just like any other explicit route.
 
@@ -50,11 +52,11 @@ The browser half talks to the Host through the plugin's own prefix route under `
 
 | Method | Purpose |
 |---|---|
-| `catalog` | Models and advertised efforts, already narrowed to the deployment ceiling (plus the Session's own route when the Host can resolve it). |
+| `catalog` | Models and advertised efforts, already narrowed to the deployment ceiling. |
 | `storedPolicy` | One Session's stored policy by id. Needs no live Agent. |
 | `policy` | The editor's full context: the stored policy, whether it is a subagent Session, its parent route, and the deployment ceiling. Needs a live Agent. |
-| `setPolicy` | Replace or clear (`null`) one Session's policy. Refuses routes outside the ceiling. Needs no live Agent. |
-| `defaults` / `saveDefaults` | Read or write the new-Session defaults. |
+| `setPolicy` | Replace or clear (`null`) one Session's policy. Drops routes outside the current ceiling and returns them as `dropped`. Needs no live Agent. |
+| `defaults` / `saveDefaults` | Read or write the new-Session defaults; a default outside the ceiling is dropped and returned as `dropped`. |
 
 Every read the editor depends on for rendering is Agent-independent. The catalogue is global, and a stored policy is addressed by Session id, so a Session the Host has not entered — a just-closed page, a fork it restarted away from, an id handed out before the Agent is entered — still shows a populated editor. Only `policy`, which exists to decorate the editor, requires a live Agent; the Client requests it separately and drops the route line when it fails instead of blanking the list.
 

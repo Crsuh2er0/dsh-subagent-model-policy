@@ -3,6 +3,9 @@
   "version": "1.2.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "description": "Per-Session allowlists of the models and reasoning efforts subagents may select, with editable new-Session defaults.",
   "license": "MIT",
   "exports": {

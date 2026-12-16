@@ -52,6 +52,10 @@ window.__ModuleLoader__.load({
         defaultsError: '默认值保存失败：',
         defaultsEmpty: '未设置默认值：新会话沿用「仅本会话模型」。',
         sectionLabel: '子代理模型策略',
+        droppedModels: '以下模型已不再被部署授权，已从策略中移除：',
+        staleModels: '以下已选模型当前不在部署授权范围内，保存时会自动移除：',
+        saveError: '保存失败：',
+        defaultsLoadError: '默认值加载失败：',
       },
       en: {
         button: 'Subagent model policy',
@@ -81,6 +85,10 @@ window.__ModuleLoader__.load({
         defaultsError: 'Could not save defaults: ',
         defaultsEmpty: 'No defaults set: new Sessions start with "this Session\'s model only".',
         sectionLabel: 'Subagent model policy',
+        droppedModels: 'These models are no longer authorized by this deployment and were removed from the policy: ',
+        staleModels: 'These selected models are not authorized by this deployment right now; saving removes them: ',
+        saveError: 'Could not save: ',
+        defaultsLoadError: 'Could not load defaults: ',
       },
     }
 
@@ -130,6 +138,14 @@ window.__ModuleLoader__.load({
 
     /** Key of one route. */
     const keyOf = route => `${route.provider}\u0000${route.model}`
+
+    /** Provider/model routes from an API field, tolerating a missing or odd value. */
+    function routeList(value) {
+      return Array.isArray(value)
+        ? value.filter(route => route !== null && typeof route === 'object'
+          && typeof route.provider === 'string' && typeof route.model === 'string')
+        : []
+    }
 
     /** The advertised effort ids of one catalogue model. */
     const effortsOf = model => (model?.efforts ?? []).map(effort => effort.id)
@@ -255,13 +271,49 @@ window.__ModuleLoader__.load({
         }))))
     }
 
+    /**
+     * Draft routes the deployment ceiling no longer admits.
+     *
+     * This mirrors the Host's write boundary exactly: a route is dropped only
+     * when the ceiling does not list it. A route missing from the catalogue
+     * for another reason (a provider that is temporarily unavailable, a
+     * retired model) is not stale, because the write keeps it.
+     *
+     * @param ceiling - the ceiling the Host last reported, or `undefined`.
+     * @param draft - routes currently selected in the editor.
+     */
+    function staleRoutesOf(ceiling, draft) {
+      if (!Array.isArray(ceiling)) return []
+      // The ceiling crosses the same network boundary as `dropped`, so it is
+      // filtered the same way before a malformed entry can poison a key.
+      const offered = new Set(routeList(ceiling).map(route => keyOf(route)))
+      return draft.filter(route => !offered.has(keyOf(route)))
+    }
+
+    /**
+     * Warn about draft routes the deployment ceiling no longer admits.
+     *
+     * A stored policy can outlive a ceiling edit: the global allowlist changed
+     * after it was saved, so the route is already unusable and the editor no
+     * longer renders it. Naming them here, before the save drops them, keeps
+     * an invisible entry from being a surprise.
+     */
+    function StaleRoutes({ ceiling, draft, text }) {
+      const stale = useMemo(() => staleRoutesOf(ceiling, draft), [ceiling, draft])
+      if (stale.length === 0) return null
+      return h('p', { className: 'smpm-warn', role: 'status' },
+        `${text}${stale.map(route => `${route.provider}/${route.model}`).join(', ')}`)
+    }
+
     /** The header button and its dialog. */
     function PolicyButton({ sessionId, ctx }) {
       const t = useTranslate(ctx)
       const [open, setOpen] = useState(false)
       const [loading, setLoading] = useState(false)
       const [busy, setBusy] = useState(false)
-      const [error, setError] = useState('')
+      const [loadError, setLoadError] = useState('')
+      const [saveError, setSaveError] = useState('')
+      const [dropped, setDropped] = useState([])
       const [saved, setSaved] = useState(false)
       const [view, setView] = useState(null)
       // The policy as stored, read by Session id. Kept apart from `view` because
@@ -277,7 +329,9 @@ window.__ModuleLoader__.load({
 
       const load = useCallback(async () => {
         setLoading(true)
-        setError('')
+        setLoadError('')
+        setSaveError('')
+        setDropped([])
         setPolicyKnown(false)
         try {
           // The catalogue is what the editor renders from, so it is fetched on
@@ -289,7 +343,7 @@ window.__ModuleLoader__.load({
             catalogView = await call('catalog', { sessionId })
           } catch (cause) {
             setCatalog(null)
-            setError(`catalog: ${cause instanceof Error ? cause.message : String(cause)}`)
+            setLoadError(`catalog: ${cause instanceof Error ? cause.message : String(cause)}`)
             return
           }
           setCatalog(catalogView)
@@ -308,7 +362,7 @@ window.__ModuleLoader__.load({
           } catch (cause) {
             // Keep the previous draft: clearing it here would let a later Save
             // overwrite a policy that was merely unreadable for a moment.
-            setError(`storedPolicy: ${cause instanceof Error ? cause.message : String(cause)}`)
+            setLoadError(`storedPolicy: ${cause instanceof Error ? cause.message : String(cause)}`)
           }
           try {
             setView(await call('policy', { sessionId }))
@@ -367,7 +421,8 @@ window.__ModuleLoader__.load({
 
       const save = useCallback(async policy => {
         setBusy(true)
-        setError('')
+        setSaveError('')
+        setDropped([])
         setSaved(false)
         try {
           const result = await call('setPolicy', { sessionId, policy })
@@ -390,9 +445,10 @@ window.__ModuleLoader__.load({
             if (result.parentRoute !== undefined) return result
             return previous === null ? null : { ...previous, policy: result.policy }
           })
+          setDropped(routeList(result.dropped))
           setSaved(true)
         } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
+          setSaveError(cause instanceof Error ? cause.message : String(cause))
         } finally {
           setBusy(false)
         }
@@ -467,13 +523,19 @@ window.__ModuleLoader__.load({
               : view.ceiling.map(route => `${route.provider}/${route.model}`).join(', ')}`)
           : null,
         loading ? h('p', { className: 'smpm-note', role: 'status' }, t('loading')) : null,
-        error === '' ? null : h('div', { className: 'smpm-error-block' },
-          h('p', { className: 'smpm-error', role: 'alert' }, `${t('loadError')}${error}`),
+        loadError === '' ? null : h('div', { className: 'smpm-error-block' },
+          h('p', { className: 'smpm-error', role: 'alert' }, `${t('loadError')}${loadError}`),
           h('button', { type: 'button', className: 'smpm-secondary', onClick: () => { void load() } }, t('retry'))),
+        saveError === '' ? null : h('p', { className: 'smpm-error', role: 'alert' }, `${t('saveError')}${saveError}`),
+        dropped.length === 0 ? null : h('p', { className: 'smpm-warn', role: 'status' },
+          `${t('droppedModels')}${dropped.map(route => `${route.provider}/${route.model}`).join(', ')}`),
+        // Until the stored policy is read back, the draft may still belong to
+        // the previous Session, so it is not compared against this ceiling.
+        h(StaleRoutes, { ceiling: catalog?.ceiling, draft: policyKnown ? draft : [], text: t('staleModels') }),
         h('div', { className: 'smpm-scroll' },
           catalog === null
             ? h('p', { className: 'smpm-note', role: 'status' },
-              loading ? t('loading') : (error === '' ? t('noCatalog') : t('loadError')))
+              loading ? t('loading') : (loadError === '' ? t('noCatalog') : t('loadError')))
             : hasModels
               ? h(RouteList, { catalog, draft, onToggle: toggleRoute, onToggleEffort: toggleEffort, disabled, emptyText: t('pickerEmpty') })
               : h('p', { className: 'smpm-note', role: 'status' }, t('noCatalog'))),
@@ -501,20 +563,24 @@ window.__ModuleLoader__.load({
       const t = useTranslate(ctx)
       const [loading, setLoading] = useState(true)
       const [busy, setBusy] = useState(false)
-      const [error, setError] = useState('')
+      const [loadError, setLoadError] = useState('')
+      const [saveError, setSaveError] = useState('')
+      const [dropped, setDropped] = useState([])
       const [saved, setSaved] = useState(false)
       const [catalog, setCatalog] = useState(null)
       const [draft, setDraft] = useState([])
 
       const load = useCallback(async () => {
         setLoading(true)
-        setError('')
+        setLoadError('')
+        setSaveError('')
+        setDropped([])
         try {
           const [defaults, catalogView] = await Promise.all([call('defaults'), call('catalog')])
           setCatalog(catalogView)
           setDraft(defaults.defaultAllowedModels.map(route => ({ ...route })))
         } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
+          setLoadError(cause instanceof Error ? cause.message : String(cause))
         } finally {
           setLoading(false)
         }
@@ -534,14 +600,19 @@ window.__ModuleLoader__.load({
 
       const save = useCallback(async () => {
         setBusy(true)
-        setError('')
+        setSaveError('')
+        setDropped([])
         setSaved(false)
         try {
           const result = await call('saveDefaults', { allowedModels: draft })
           setDraft(result.defaultAllowedModels.map(route => ({ ...route })))
+          setDropped(routeList(result.dropped))
+          // A successful write proves the data the failed load could not read,
+          // so a load error must not sit next to a success message.
+          setLoadError('')
           setSaved(true)
         } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
+          setSaveError(cause instanceof Error ? cause.message : String(cause))
         } finally {
           setBusy(false)
         }
@@ -553,7 +624,11 @@ window.__ModuleLoader__.load({
         h(Styles, null),
         h('h3', null, t('defaultsTitle')),
         h('p', null, t('defaultsHint')),
-        error === '' ? null : h('p', { className: 'smpm-error', role: 'alert' }, `${t('defaultsError')}${error}`),
+        loadError === '' ? null : h('p', { className: 'smpm-error', role: 'alert' }, `${t('defaultsLoadError')}${loadError}`),
+        saveError === '' ? null : h('p', { className: 'smpm-error', role: 'alert' }, `${t('defaultsError')}${saveError}`),
+        dropped.length === 0 ? null : h('p', { className: 'smpm-warn', role: 'status' },
+          `${t('droppedModels')}${dropped.map(route => `${route.provider}/${route.model}`).join(', ')}`),
+        h(StaleRoutes, { ceiling: catalog?.ceiling, draft, text: t('staleModels') }),
         draft.length === 0 ? h('p', null, t('defaultsEmpty')) : null,
         // The same scrollable panel the dialog uses keeps a 23-provider
         // catalogue from pushing the Save button off the page.

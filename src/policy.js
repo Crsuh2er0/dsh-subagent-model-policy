@@ -105,6 +105,34 @@ export function allowsRoute(policy, provider, model) {
 }
 
 /**
+ * Split routes into the ones a deployment ceiling still admits and the ones
+ * it no longer does.
+ *
+ * A stored policy can outlive a ceiling edit: the global allowlist may be
+ * narrowed after a Session policy was saved. The leftover route is already
+ * unusable (DSH refuses an explicit selection of it before any tool body
+ * runs), and refusing the whole write over it would make every unrelated
+ * edit fail from an editor that no longer renders it at all. The write
+ * boundary therefore drops it and reports it, which keeps a stored policy a
+ * subset of the ceiling.
+ *
+ * @param routes - normalized routes.
+ * @param global - deployment allowlist, or `undefined` when there is no ceiling.
+ * @returns `{ kept, dropped }`; nothing is dropped without a ceiling.
+ */
+export function splitByCeiling(routes, global) {
+  if (global === undefined) return { kept: routes, dropped: [] }
+  const allowed = new Set(global.map(routeKey))
+  const kept = []
+  const dropped = []
+  for (const route of routes) {
+    if (allowed.has(routeKey(route))) kept.push(route)
+    else dropped.push(route)
+  }
+  return { kept, dropped }
+}
+
+/**
  * Validate one model-facing delegation request against a policy.
  *
  * Two restrictions stack. The deployment-wide allowlist (`global`) is applied

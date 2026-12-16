@@ -30,6 +30,7 @@ import {
   describePolicy,
   normalizeRoutes,
   samePolicy,
+  splitByCeiling,
   validateInherited,
   validateSelection,
 } from './src/policy.js'
@@ -179,6 +180,11 @@ function readGlobalAllowlist(ctx) {
  */
 function selectableRoutes(global) {
   return new Set(global.map(route => `${route.provider}\u0000${route.model}`))
+}
+
+/** Provider/model labels of a route list, for the editor's report. */
+function routeLabels(routes) {
+  return routes.map(route => ({ provider: route.provider, model: route.model }))
 }
 
 /**
@@ -563,27 +569,19 @@ async function dispatch(ctx, domain, method, body) {
   if (method === 'defaults') return { defaultAllowedModels: readDefaults(domain) }
 
   if (method === 'saveDefaults') {
-    const routes = normalizeRoutes(body.allowedModels)
-    await assertEffortsSupported(ctx, routes)
-    const next = routes.map(route => ({ provider: route.provider, model: route.model }))
-    // The defaults seed new Sessions, so they must obey the same ceiling as a
-    // Session policy: a default outside it would create a policy that the
-    // catalogue never shows and that setPolicy itself would refuse.
-    const global = readGlobalAllowlist(ctx)
-    if (global !== undefined) {
-      const allowed = selectableRoutes(global)
-      const blocked = next.find(route => !allowed.has(`${route.provider}\u0000${route.model}`))
-      if (blocked !== undefined) {
-        throw new Error(`"${blocked.provider}/${blocked.model}" is not authorized by this deployment's `
-          + 'subagent model selection, so it cannot be a new-Session default')
-      }
-    }
+    // The defaults seed new Sessions, so they obey the same ceiling as a
+    // Session policy. A route the ceiling no longer authorizes is dropped and
+    // reported instead of failing the whole save: the ceiling can be narrowed
+    // after the defaults were stored, and the stale entry is already unusable.
+    const { kept, dropped } = splitByCeiling(normalizeRoutes(body.allowedModels), readGlobalAllowlist(ctx))
+    await assertEffortsSupported(ctx, kept)
+    const next = kept.map(route => ({ provider: route.provider, model: route.model }))
     const current = readDefaults(domain)
     if (samePolicy({ allowedModels: next }, { allowedModels: current })) {
-      return { updated: false, defaultAllowedModels: current }
+      return { updated: false, defaultAllowedModels: current, dropped: routeLabels(dropped) }
     }
     await domain.global.set({ defaultAllowedModels: next })
-    return { updated: true, defaultAllowedModels: next }
+    return { updated: true, defaultAllowedModels: next, dropped: routeLabels(dropped) }
   }
 
   if (method === 'policy') {
@@ -603,30 +601,27 @@ async function dispatch(ctx, domain, method, body) {
   if (method === 'setPolicy') {
     // Writing needs the Session id and the deployment ceiling, not a live
     // Agent: the record is durable and the guard reads it by id at the next
-    // delegation. A live Agent is used only to enrich the response and to let
-    // the Session's own route through the ceiling check.
+    // delegation. A live Agent is used only to enrich the response.
     if (typeof body.sessionId !== 'string' || body.sessionId.length === 0) {
       throw new Error('sessionId must be a non-empty string')
     }
     const sessionId = body.sessionId
     const liveAgent = ctx.agents.get(sessionId)
     // `null` clears the row and restores DSH's "parent route only" default.
-    const policy = body.policy === null
+    let policy = body.policy === null
       ? null
       : { allowedModels: normalizeRoutes(body.policy?.allowedModels) }
+    let dropped = []
     if (policy !== null) {
+      // Reconcile against the ceiling as it is now, not as it was when the
+      // editor loaded: the global allowlist can change while the editor is
+      // open, and a route it no longer admits must not block the rest.
+      const split = splitByCeiling(policy.allowedModels, readGlobalAllowlist(ctx))
+      policy = { allowedModels: split.kept }
+      dropped = split.dropped
+      // Only the surviving routes are validated: a dropped route is gone, so
+      // its provider cannot fail the write for a reason the user cannot act on.
       await assertEffortsSupported(ctx, policy.allowedModels)
-      // Storing a route the deployment ceiling forbids would create an entry
-      // that can never be used, so it is refused at the write boundary instead.
-      const global = readGlobalAllowlist(ctx)
-      if (global !== undefined) {
-        const allowed = selectableRoutes(global)
-        const blocked = policy.allowedModels.find(route => !allowed.has(`${route.provider}\u0000${route.model}`))
-        if (blocked !== undefined) {
-          throw new Error(`"${blocked.provider}/${blocked.model}" is not authorized by this deployment's `
-            + 'subagent model selection, so this Session cannot allow it')
-        }
-      }
     }
     const current = readPolicy(domain, sessionId)
     if (samePolicy(current, policy)) {
@@ -634,6 +629,7 @@ async function dispatch(ctx, domain, method, body) {
         updated: false,
         sessionId,
         policy: current,
+        dropped: routeLabels(dropped),
         ...(liveAgent === undefined ? {} : policyView(ctx, domain, liveAgent)),
       }
     }
@@ -642,6 +638,7 @@ async function dispatch(ctx, domain, method, body) {
       updated: true,
       sessionId,
       policy: readPolicy(domain, sessionId),
+      dropped: routeLabels(dropped),
       ...(liveAgent === undefined ? {} : policyView(ctx, domain, liveAgent)),
     }
   }
