@@ -4,9 +4,9 @@ An installable DeepSeek Harness bundle that decides, per Session, exactly which 
 
 ## Features
 
-- **Per-Session allowlist.** A compact policy button sits in the Session header utilities, beside the sandbox-allowlist control. It lists every registered provider, its advertised models, and each model's reasoning efforts.
+- **Per-Session allowlist.** A compact policy button sits in the Session header utilities, beside the sandbox-allowlist control, and in the right-aligned options row of the blank New Session page (the header utilities are hidden there). It lists every registered provider, its advertised models, and each model's reasoning efforts.
 - **Editable while the Session runs.** A saved policy is consulted on the next delegation, so a change applies immediately. Subagents that are already running keep the route they started with.
-- **New-Session defaults.** A **Subagent model policy** page under Settings chooses the allowlist a brand-new Session is seeded with. Existing Sessions are never rewritten.
+- **New-Session defaults.** A **Subagent model policy** page under Settings chooses the allowlist a brand-new Session is seeded with, including each route's reasoning-effort list, and validates an effort against what the model advertises before saving. Existing Sessions are never rewritten.
 - **Model-facing discovery.** `list_subagent_model_policy` reports the current policy and, per allowed route, the reasoning efforts that route actually offers.
 - **Two distinct "nothing allowed" answers.** A Session with no policy may only reuse its own model; a Session with an *empty* policy refuses every explicit child route. Both are expressible, so "revoke everything" does not silently fall back to the permissive default.
 - **Inheritance counts as a choice.** With a policy set, a delegation that names no model inherits the parent route, and that inheritance is validated too: if the parent route (or its reasoning effort) is not allowed, the call is refused with a message listing the allowed routes. Otherwise a policy would only bind calls that happen to name a model. A Session with no policy keeps DSH's shipped behaviour, where the parent route is the only usable one by definition.
@@ -56,7 +56,7 @@ The browser half talks to the Host through the plugin's own prefix route under `
 | `storedPolicy` | One Session's stored policy by id. Needs no live Agent. |
 | `policy` | The editor's full context: the stored policy, whether it is a subagent Session, its parent route, and the deployment ceiling. Needs a live Agent. |
 | `setPolicy` | Replace or clear (`null`) one Session's policy. Drops routes outside the current ceiling and returns them as `dropped`. Needs no live Agent. |
-| `defaults` / `saveDefaults` | Read or write the new-Session defaults; a default outside the ceiling is dropped and returned as `dropped`. |
+| `defaults` / `saveDefaults` | Read or write the new-Session defaults, effort lists included; a default outside the ceiling is dropped and returned as `dropped`. |
 
 Every read the editor depends on for rendering is Agent-independent. The catalogue is global, and a stored policy is addressed by Session id, so a Session the Host has not entered — a just-closed page, a fork it restarted away from, an id handed out before the Agent is entered — still shows a populated editor. Only `policy`, which exists to decorate the editor, requires a live Agent; the Client requests it separately and drops the route line when it fails instead of blanking the list.
 
@@ -70,5 +70,5 @@ In DSH open **Plugins** → **Add plugin**, select this package directory, then 
 - **The API route has no login of its own.** It is a plain web-server handler, so it inherits whatever reach the listener has rather than the page's session. Cross-site browser requests are refused (a request whose `Sec-Fetch-Site` is not `same-origin`/`none`, or whose `Origin` disagrees with `Host`, never reaches an endpoint), which closes the CSRF path; a non-browser client that can reach the port can still read and rewrite a Session's policy. The damage stays bounded because a policy can only *narrow* the deployment ceiling, never widen it. Bind DSH to loopback if that reach is not intended.
 - The guard covers the stock `subagent` and `subagent_fork` tool names. A third-party delegation tool needs its own guard.
 - Per-child model routing requires a provider whose `capabilities.agentOptions` is set; a provider without it can still inherit the default route but cannot run an explicit override.
-- The Settings page stores provider/model pairs only. Exact reasoning-effort limits are configured per Session from the header button, because an effort list only means something against a Session's current route.
+- An effort list records what the model advertised when it was saved, and it is only checked at save time. If a provider later removes an effort, the editor no longer renders it, so the next save is refused with a message naming it; remove and re-add the model to rebuild the list from what the model now advertises. Until then the guard enforces the stored ids literally: a removed effort is still admitted (the adapter may reject it later), while a newly added effort is refused.
 - Stored policy records are not pruned when a Session is archived, so the domain keeps one small row per Session that ever had a policy.

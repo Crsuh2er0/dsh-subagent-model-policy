@@ -63,19 +63,36 @@ export function normalizeRoutes(input) {
 }
 
 /**
+ * Detach a route list into a caller-owned value.
+ *
+ * Both halves keep route lists in long-lived places (the storage domain, the
+ * editor's draft), so every hand-off copies the `efforts` arrays as well:
+ * sharing one would let a caller's later edit rewrite durable state.
+ *
+ * @param routes - stored or incoming `{ provider, model, efforts? }` list.
+ * @returns a new list with copied effort arrays.
+ */
+export function cloneRoutes(routes) {
+  return routes.map(route => {
+    if (route.efforts === undefined) return { provider: route.provider, model: route.model }
+    // Fail closed on a malformed stored list: spreading a string would turn it
+    // into one "effort" per character, which the guard would then accept.
+    return {
+      provider: route.provider,
+      model: route.model,
+      efforts: Array.isArray(route.efforts) ? [...route.efforts] : [],
+    }
+  })
+}
+
+/**
  * Detach a stored policy into a caller-owned value.
  * @param policy - stored or incoming policy; `null` means "never configured".
  * @returns a detached policy, or `null`.
  */
 export function clonePolicy(policy) {
   if (policy === null || policy === undefined) return null
-  return {
-    allowedModels: policy.allowedModels.map(route => (
-      route.efforts === undefined
-        ? { provider: route.provider, model: route.model }
-        : { provider: route.provider, model: route.model, efforts: [...route.efforts] }
-    )),
-  }
+  return { allowedModels: cloneRoutes(policy.allowedModels) }
 }
 
 /** Whether two policies are the same value. */
@@ -233,14 +250,29 @@ export function validateInherited(policy, parent) {
     .join(', ') || 'none'
   if (!allowsRoute(policy, parent.provider, parent.model)) {
     throw new Error(`a subagent would inherit "${parent.provider}/${parent.model}", which this Session's policy `
-      + `does not allow; pass \`provider\` and \`model\` explicitly (allowed here: ${listed})`)
+      + (policy.allowedModels.length === 0
+        ? 'does not allow any model; configure the policy before delegating'
+        : `does not allow; pass \`provider\` and \`model\` explicitly (allowed here: ${listed})`))
   }
   if (parent.reasoningEffort === undefined) return
   const allowed = effortsFor(policy, parent.provider, parent.model)
   if (allowed !== undefined && !allowed.includes(parent.reasoningEffort)) {
+    // An empty list is a limit, not a missing setting: naming an effort
+    // explicitly cannot succeed on this route, so do not suggest it.
+    if (allowed.length === 0) {
+      const alternative = policy.allowedModels.some(route => (
+        (route.provider !== parent.provider || route.model !== parent.model)
+        && (route.efforts === undefined || route.efforts.length > 0)
+      ))
+      throw new Error(`a subagent would inherit reasoning effort "${parent.reasoningEffort}" for `
+        + `"${parent.provider}/${parent.model}", but this Session's policy allows no explicit reasoning `
+        + `effort on that route; ${alternative
+          ? 'select another allowed route explicitly, or clear the policy'
+          : 'clear the policy or allow an effort on it'}`)
+    }
     throw new Error(`a subagent would inherit reasoning effort "${parent.reasoningEffort}" for `
       + `"${parent.provider}/${parent.model}", which this Session's policy does not allow; `
-      + `pass \`reasoning_effort\` explicitly (allowed here: ${allowed.join(', ') || 'none'})`)
+      + `pass \`reasoning_effort\` explicitly (allowed here: ${allowed.join(', ')})`)
   }
 }
 

@@ -47,7 +47,7 @@ window.__ModuleLoader__.load({
         noCatalog: '没有可用模型。部署上限可能过窄，或没有注册任何提供商。',
         pickerEmpty: '没有可用的提供商/模型行。',
         defaultsTitle: '新会话默认子代理模型',
-        defaultsHint: '为新建会话设置初始允许模型；已有会话不受影响，也不会被覆盖。',
+        defaultsHint: '为新建会话设置初始允许的模型与思考强度；已有会话不受影响，也不会被覆盖。新勾选的模型默认允许它的全部思考强度，取消勾选某个强度后才会写入明确的强度列表；全部取消等于不允许它指定强度。',
         defaultsSaved: '默认值已保存。',
         defaultsError: '默认值保存失败：',
         defaultsEmpty: '未设置默认值：新会话沿用「仅本会话模型」。',
@@ -80,7 +80,7 @@ window.__ModuleLoader__.load({
         noCatalog: 'No models are available. The deployment ceiling may be too narrow, or no provider is registered.',
         pickerEmpty: 'No provider/model row is available.',
         defaultsTitle: 'Default subagent models for new Sessions',
-        defaultsHint: 'Set the initial allowed models for new Sessions. Existing Sessions are untouched.',
+        defaultsHint: 'Set the initial allowed models and reasoning efforts for new Sessions. Existing Sessions are untouched. A newly checked model allows all of its efforts until one is unchecked, which starts an explicit list; clearing every effort means it may not be given an explicit effort.',
         defaultsSaved: 'Defaults saved.',
         defaultsError: 'Could not save defaults: ',
         defaultsEmpty: 'No defaults set: new Sessions start with "this Session\'s model only".',
@@ -145,6 +145,36 @@ window.__ModuleLoader__.load({
         ? value.filter(route => route !== null && typeof route === 'object'
           && typeof route.provider === 'string' && typeof route.model === 'string')
         : []
+    }
+
+    /** Detached editor draft from stored routes. */
+    function draftOf(routes) {
+      return routes.map(route => ({
+        provider: route.provider,
+        model: route.model,
+        ...(route.efforts === undefined ? {} : { efforts: [...route.efforts] }),
+      }))
+    }
+
+    /**
+     * Flip one effort in a draft.
+     *
+     * A route stored without an effort list means "no extra limit", and the
+     * picker shows every advertised effort as checked for it. Toggling must
+     * start from that effective set: starting from [] would turn one uncheck
+     * into "allow only this one".
+     */
+    function toggleDraftEffort(draft, route, effort, supported) {
+      return draft.map(item => {
+        if (keyOf(item) !== keyOf(route)) return item
+        const permitted = item.efforts ?? supported
+        return {
+          ...item,
+          efforts: permitted.includes(effort)
+            ? permitted.filter(value => value !== effort)
+            : [...permitted, effort],
+        }
+      })
     }
 
     /** The advertised effort ids of one catalogue model. */
@@ -236,7 +266,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The shared provider/model picker. */
-    function RouteList({ catalog, draft, onToggle, onToggleEffort, disabled, showEfforts = true, emptyText }) {
+    function RouteList({ catalog, draft, onToggle, onToggleEffort, disabled, emptyText }) {
       const groups = useMemo(() => groupModels(catalog), [catalog])
       const selected = useMemo(() => new Map(draft.map(route => [keyOf(route), route])), [draft])
       if (groups.length === 0) {
@@ -259,7 +289,7 @@ window.__ModuleLoader__.load({
               }),
               h('span', null, model.name || model.id),
               h('code', null, `${provider}/${model.id}`)),
-            !showEfforts || route === undefined || supported.length === 0 ? null : h('div', { className: 'smpm-efforts' },
+            route === undefined || supported.length === 0 ? null : h('div', { className: 'smpm-efforts' },
               supported.map(effort => h('label', { key: effort, className: 'smpm-effort' },
                 h('input', {
                   type: 'checkbox',
@@ -350,13 +380,7 @@ window.__ModuleLoader__.load({
           try {
             const storedView = await call('storedPolicy', { sessionId })
             setStored(storedView.policy)
-            setDraft(storedView.policy === null
-              ? []
-              : storedView.policy.allowedModels.map(route => ({
-                provider: route.provider,
-                model: route.model,
-                ...(route.efforts === undefined ? {} : { efforts: [...route.efforts] }),
-              })))
+            setDraft(storedView.policy === null ? [] : draftOf(storedView.policy.allowedModels))
             // Only now does `draft` provably mirror the stored policy.
             setPolicyKnown(true)
           } catch (cause) {
@@ -403,20 +427,7 @@ window.__ModuleLoader__.load({
 
       const toggleEffort = useCallback((route, effort, supported) => {
         setSaved(false)
-        setDraft(previous => previous.map(item => {
-          if (keyOf(item) !== keyOf(route)) return item
-          // A route stored without an effort list means "no extra limit", and
-          // the UI shows every advertised effort as checked. Toggling must start
-          // from that effective set: starting from [] would turn one uncheck
-          // into "allow only this one".
-          const permitted = item.efforts ?? supported
-          return {
-            ...item,
-            efforts: permitted.includes(effort)
-              ? permitted.filter(value => value !== effort)
-              : [...permitted, effort],
-          }
-        }))
+        setDraft(previous => toggleDraftEffort(previous, route, effort, supported))
       }, [])
 
       const save = useCallback(async policy => {
@@ -429,13 +440,7 @@ window.__ModuleLoader__.load({
           // The write response always carries the stored policy, but the Session
           // context around it only exists when the Host could resolve the Agent.
           setStored(result.policy)
-          setDraft(result.policy === null
-            ? []
-            : result.policy.allowedModels.map(route => ({
-              provider: route.provider,
-              model: route.model,
-              ...(route.efforts === undefined ? {} : { efforts: [...route.efforts] }),
-            })))
+          setDraft(result.policy === null ? [] : draftOf(result.policy.allowedModels))
           setPolicyKnown(true)
           // The route line can only be refreshed when the Host still resolves
           // the Agent, but the policy part must always follow the write: keeping
@@ -578,7 +583,7 @@ window.__ModuleLoader__.load({
         try {
           const [defaults, catalogView] = await Promise.all([call('defaults'), call('catalog')])
           setCatalog(catalogView)
-          setDraft(defaults.defaultAllowedModels.map(route => ({ ...route })))
+          setDraft(draftOf(defaults.defaultAllowedModels))
         } catch (cause) {
           setLoadError(cause instanceof Error ? cause.message : String(cause))
         } finally {
@@ -594,8 +599,16 @@ window.__ModuleLoader__.load({
           const key = `${provider}\u0000${model.id}`
           if (!checked) return previous.filter(route => keyOf(route) !== key)
           if (previous.some(route => keyOf(route) === key)) return previous
+          // No effort list on check: an absent list means "no extra limit", so
+          // a default does not pin today's advertised efforts into every new
+          // Session. Unchecking one effort creates the explicit list.
           return [...previous, { provider, model: model.id }]
         })
+      }, [])
+
+      const toggleEffort = useCallback((route, effort, supported) => {
+        setSaved(false)
+        setDraft(previous => toggleDraftEffort(previous, route, effort, supported))
       }, [])
 
       const save = useCallback(async () => {
@@ -605,7 +618,7 @@ window.__ModuleLoader__.load({
         setSaved(false)
         try {
           const result = await call('saveDefaults', { allowedModels: draft })
-          setDraft(result.defaultAllowedModels.map(route => ({ ...route })))
+          setDraft(draftOf(result.defaultAllowedModels))
           setDropped(routeList(result.dropped))
           // A successful write proves the data the failed load could not read,
           // so a load error must not sit next to a success message.
@@ -636,7 +649,7 @@ window.__ModuleLoader__.load({
           loading
             ? h('p', { className: 'smpm-note', role: 'status' }, t('loading'))
             : hasModels
-              ? h(RouteList, { catalog, draft, onToggle: toggleRoute, onToggleEffort: () => {}, disabled: busy, showEfforts: false, emptyText: t('pickerEmpty') })
+              ? h(RouteList, { catalog, draft, onToggle: toggleRoute, onToggleEffort: toggleEffort, disabled: busy, emptyText: t('pickerEmpty') })
               : h('p', { className: 'smpm-note' }, t('noCatalog'))),
         h('div', { className: 'smpm-actions' },
           h('button', {
@@ -656,6 +669,20 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities',
+          id: 'subagent-model-policy',
+          order: 92,
+          label: () => t('button'),
+        }, props => h(SurfaceBoundary, null, h(PolicyButton, {
+          sessionId: props.sessionId,
+          ctx,
+        }))))
+
+        // The blank New Session page hides the header utilities, so the same
+        // editor is offered from the Hero's right-aligned options row instead.
+        // The header's true corner is a single-occupant slot already taken by
+        // the right-sidebar opener, so it is not an extension point here.
+        ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
+          name: 'conversation.hero.options',
           id: 'subagent-model-policy',
           order: 92,
           label: () => t('button'),

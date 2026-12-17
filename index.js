@@ -27,6 +27,7 @@
 import {
   allowsRoute,
   clonePolicy,
+  cloneRoutes,
   describePolicy,
   normalizeRoutes,
   samePolicy,
@@ -49,18 +50,21 @@ const API_PREFIX = '/subagent-model-policy/api'
 const routeNode = object({
   provider: required(string({ min: 1 })),
   model: required(string({ min: 1 })),
+  efforts: array(string({ min: 1 })),
 })
 
 /** Stored per-Session record: the Session id is the table key. */
 const policyRecord = schema(object({
-  allowedModels: required(array(object({
-    provider: required(string({ min: 1 })),
-    model: required(string({ min: 1 })),
-    efforts: array(string({ min: 1 })),
-  }))),
+  allowedModels: required(array(routeNode)),
 }))
 
-/** Stored global defaults. */
+/**
+ * Stored global defaults.
+ *
+ * A default route carries the same optional `efforts` narrowing as a Session
+ * route: the defaults are copied into every new Session's policy, so an effort
+ * limit set here has to survive that copy.
+ */
 const defaultsRecord = schema(object({
   defaultAllowedModels: required(array(routeNode)),
 }))
@@ -131,8 +135,8 @@ async function writePolicy(domain, sessionId, policy) {
   await table.put(sessionId, { allowedModels: policy.allowedModels })
 }
 
-/** Read the new-Session defaults. */
-const readDefaults = domain => domain.global.get().defaultAllowedModels
+/** Read the new-Session defaults as a caller-owned value. */
+const readDefaults = domain => cloneRoutes(domain.global.get().defaultAllowedModels)
 
 /**
  * Read the deployment-wide allowlist that DSH applies before any tool body.
@@ -268,7 +272,8 @@ export async function apply(ctx) {
       if (readPolicy(domain, session.id) !== null) return
       const defaults = readDefaults(domain)
       if (defaults.length === 0) return
-      await writePolicy(domain, session.id, { allowedModels: defaults.map(route => ({ ...route })) })
+      // `defaults` is already detached from the global record by readDefaults.
+      await writePolicy(domain, session.id, { allowedModels: defaults })
     } catch (error) {
       ctx.logger?.warn?.('subagent-model-policy: could not seed the new Session policy', error)
     }
@@ -573,15 +578,20 @@ async function dispatch(ctx, domain, method, body) {
     // Session policy. A route the ceiling no longer authorizes is dropped and
     // reported instead of failing the whole save: the ceiling can be narrowed
     // after the defaults were stored, and the stale entry is already unusable.
-    const { kept, dropped } = splitByCeiling(normalizeRoutes(body.allowedModels), readGlobalAllowlist(ctx))
-    await assertEffortsSupported(ctx, kept)
-    const next = kept.map(route => ({ provider: route.provider, model: route.model }))
+    const { kept: next, dropped } = splitByCeiling(normalizeRoutes(body.allowedModels), readGlobalAllowlist(ctx))
+    await assertEffortsSupported(ctx, next)
+    // Efforts are part of a default, not decoration: a new Session is seeded
+    // with this exact narrowing, so dropping them here would silently widen
+    // every Session created afterwards.
     const current = readDefaults(domain)
     if (samePolicy({ allowedModels: next }, { allowedModels: current })) {
       return { updated: false, defaultAllowedModels: current, dropped: routeLabels(dropped) }
     }
     await domain.global.set({ defaultAllowedModels: next })
-    return { updated: true, defaultAllowedModels: next, dropped: routeLabels(dropped) }
+    // Read back instead of echoing `next`: the response must be caller-owned,
+    // exactly like the read and seed paths, or a consumer could mutate the
+    // durable defaults through it.
+    return { updated: true, defaultAllowedModels: readDefaults(domain), dropped: routeLabels(dropped) }
   }
 
   if (method === 'policy') {

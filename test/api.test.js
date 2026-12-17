@@ -30,7 +30,7 @@ function makeCtx(domain, state) {
     effect(fn) { fn() },
     storageDomain: { open: async () => domain },
     tools: { guard(fn) { state.guard = fn }, register() {} },
-    on() {},
+    on(name, fn) { state.listeners[name] = fn },
     get(name) {
       if (name !== 'configEditor') return undefined
       return {
@@ -46,10 +46,12 @@ function makeCtx(domain, state) {
     llm: {
       listProviders: async () => [],
       listModels: async () => [],
-      // Any route that reaches effort validation fails loudly here, which is
-      // exactly what a dropped route must never do.
+      // Only routes listed in `state.reasoning` resolve. Any other route fails
+      // loudly, which is exactly what a dropped route must never do.
       resolveModelInfo: async (provider, model) => {
-        throw new Error(`unknown model ${provider}/${model}`)
+        const efforts = state.reasoning[`${provider}/${model}`]
+        if (efforts === undefined) throw new Error(`unknown model ${provider}/${model}`)
+        return { name: model, reasoning: { efforts: efforts.map(id => ({ id, name: id })) } }
       },
     },
     systemPrompt: { section() {}, getSectionOrder: () => 0 },
@@ -90,17 +92,18 @@ function makeResponse() {
  * Mount the Host half on an in-memory domain and expose the API route and the
  * delegation guard it registered.
  */
-async function createHost({ ceiling, sessions = {}, defaults = [] } = {}) {
+async function createHost({ ceiling, sessions = {}, defaults = [], reasoning = {} } = {}) {
   const domain = makeDomain()
   for (const [id, allowedModels] of Object.entries(sessions)) {
     await domain.table('sessions').put(id, { allowedModels })
   }
   await domain.global.set({ defaultAllowedModels: defaults })
-  const state = { ceiling, handler: undefined, guard: undefined }
+  const state = { ceiling, reasoning, handler: undefined, guard: undefined, listeners: {} }
   await apply(makeCtx(domain, state))
   return {
     domain,
     guard: execution => state.guard(execution),
+    async emit(name, payload) { await state.listeners[name]?.(payload) },
     async call(method, body) {
       const res = makeResponse()
       await state.handler(makeRequest(method, body), res)
@@ -182,4 +185,103 @@ test('an inherited parent route stays usable even when the ceiling drops it', as
     options: {},
   }
   assert.equal(host.guard({ name: 'subagent', agent, arguments: {} }), undefined)
+})
+
+test('the new-Session defaults keep reasoning-effort narrowing', async () => {
+  const host = await createHost({ reasoning: { 'acme/B': ['low', 'high'] } })
+  const narrowed = { ...B, efforts: ['high'] }
+  const res = await host.call('saveDefaults', { allowedModels: [narrowed] })
+  assert.equal(res.ok, true, JSON.stringify(res))
+  assert.deepEqual(res.value.defaultAllowedModels, [narrowed])
+  assert.deepEqual((await host.call('defaults', {})).value.defaultAllowedModels, [narrowed])
+  assert.deepEqual(host.domain.global.get().defaultAllowedModels, [narrowed])
+})
+
+test('a default effort the model does not advertise is refused', async () => {
+  // A distinct stored default makes a partial write detectable: without it,
+  // "still empty" would also hold if the refused save had written half a route.
+  const host = await createHost({ defaults: [A], reasoning: { 'acme/B': ['low', 'high'] } })
+  const res = await host.call('saveDefaults', { allowedModels: [{ ...B, efforts: ['ultra'] }] })
+  assert.equal(res.ok, false, JSON.stringify(res))
+  assert.match(res.error.message, /does not offer reasoning effort "ultra"/)
+  assert.deepEqual(host.domain.global.get().defaultAllowedModels, [A])
+})
+
+test('a new Session is seeded with the default effort narrowing', async () => {
+  const host = await createHost({ defaults: [{ ...B, efforts: ['high'] }] })
+  await host.emit('agent/created', {
+    agent: { session: { id: 'fresh', header: { origin: 'user' }, firstLiveSeq: 0 } },
+  })
+  const seeded = host.domain.sessions.get('fresh').allowedModels
+  assert.deepEqual(seeded, [{ ...B, efforts: ['high'] }])
+  // The seeded row must own its effort array: a later edit to it must not
+  // rewrite the defaults every other new Session is copied from.
+  seeded[0].efforts.push('low')
+  assert.deepEqual(host.domain.global.get().defaultAllowedModels, [{ ...B, efforts: ['high'] }])
+})
+
+test('an empty effort list survives storage and seeding', async () => {
+  // `[]` is not "unset": it means the model may not be given an explicit
+  // effort at all. It must round-trip through the defaults and the seed.
+  const host = await createHost({ reasoning: { 'acme/B': ['low', 'high'] } })
+  const cleared = { ...B, efforts: [] }
+  const res = await host.call('saveDefaults', { allowedModels: [cleared] })
+  assert.equal(res.ok, true, JSON.stringify(res))
+  assert.deepEqual(res.value.defaultAllowedModels, [cleared])
+  assert.deepEqual((await host.call('defaults', {})).value.defaultAllowedModels, [cleared])
+  await host.emit('agent/created', {
+    agent: { session: { id: 'no-effort', header: { origin: 'user' }, firstLiveSeq: 0 } },
+  })
+  assert.deepEqual(host.domain.sessions.get('no-effort').allowedModels, [cleared])
+})
+
+test('a dropped default route is not effort-validated', async () => {
+  // A is outside the ceiling and carries an effort no model here advertises.
+  // Dropping it must happen before effort validation, exactly as in setPolicy.
+  const host = await createHost({ ceiling: CEILING })
+  const res = await host.call('saveDefaults', {
+    allowedModels: [{ ...A, efforts: ['high'] }, B],
+  })
+  assert.equal(res.ok, true, JSON.stringify(res))
+  assert.deepEqual(res.value.defaultAllowedModels, [B])
+  assert.deepEqual(res.value.dropped, [A])
+})
+
+test('a seeded default effort is enforced by the delegation guard', async () => {
+  const host = await createHost({ defaults: [{ ...B, efforts: ['high'] }] })
+  await host.emit('agent/created', {
+    agent: { session: { id: 'seeded', header: { origin: 'user' }, firstLiveSeq: 0 } },
+  })
+  const agent = {
+    id: 'seeded',
+    session: { requestHeader: () => ({ config: { provider: B.provider, model: B.model, reasoningEffort: 'low' } }) },
+    options: {},
+  }
+  const explicit = host.guard({
+    name: 'subagent',
+    agent,
+    arguments: { provider: B.provider, model: B.model, reasoning_effort: 'low' },
+  })
+  assert.ok(explicit)
+  assert.match(explicit.reason, /reasoning effort "low" is not allowed/)
+  const inherited = host.guard({ name: 'subagent', agent, arguments: {} })
+  assert.ok(inherited)
+  assert.match(inherited.reason, /inherit reasoning effort "low"/)
+  assert.equal(
+    host.guard({
+      name: 'subagent',
+      agent,
+      arguments: { provider: B.provider, model: B.model, reasoning_effort: 'high' },
+    }),
+    undefined,
+  )
+})
+
+test('the defaults write response is detached from durable state', async () => {
+  const host = await createHost({ reasoning: { 'acme/B': ['low', 'high'] } })
+  const res = await host.call('saveDefaults', { allowedModels: [{ ...B, efforts: ['high'] }] })
+  assert.equal(res.ok, true, JSON.stringify(res))
+  res.value.defaultAllowedModels[0].efforts.push('low')
+  res.value.defaultAllowedModels[0].model = 'mutated'
+  assert.deepEqual(host.domain.global.get().defaultAllowedModels, [{ ...B, efforts: ['high'] }])
 })
